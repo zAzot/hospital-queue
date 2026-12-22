@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: hospital-queue
+    folder: Hospital queue
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

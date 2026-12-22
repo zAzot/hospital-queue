@@ -1,0 +1,89 @@
+# Автоматичний failover Postgres (Patroni + etcd + HAProxy):
+#   docker compose -f docker-compose.yml -f docker-compose.patroni.yml up -d --build
+# Два вузли Patroni (лідер і репліка), етcd для консенсусу, HAProxy спрямовує трафік на поточного лідера.
+# Одиночний сервіс `postgres` вимкнено (профіль standalone). Обмеження: один вузол etcd (для production потрібні 3),
+# WAL-архів/PITR і скрипти backup*.sh (звертаються до сервісу postgres) у цьому режимі не підтримуються.
+x-patroni: &patroni
+  build: ./infra/patroni
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:?}
+    POSTGRES_DB: ${POSTGRES_DB:?}
+  secrets: [postgres_password, replication_password, db_password, tls_server_crt, tls_server_key, tls_ca]
+  networks: [backend]
+  depends_on:
+    etcd:
+      condition: service_started
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.17
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    command:
+      - etcd
+      - --name=etcd0
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+    volumes:
+      - etcddata:/etcd-data
+    networks: [backend]
+
+  patroni1:
+    <<: *patroni
+    environment:
+      PATRONI_NAME: patroni1
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+    volumes:
+      - patroni1data:/var/lib/postgresql/data
+
+  patroni2:
+    <<: *patroni
+    environment:
+      PATRONI_NAME: patroni2
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+    volumes:
+      - patroni2data:/var/lib/postgresql/data
+
+  haproxy:
+    image: haproxy:3.0-alpine
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    volumes:
+      - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks: [backend]
+    depends_on: [patroni1, patroni2]
+    healthcheck:
+      # «здоровий» лише коли в кластері є лідер
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://patroni1:8008/primary || wget -q -O /dev/null http://patroni2:8008/primary"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  postgres:
+    profiles: [standalone]
+  walfix:
+    profiles: [standalone]
+
+  pgbouncer:
+    volumes:
+      - ./infra/pgbouncer/pgbouncer-patroni.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    depends_on: !override
+      haproxy:
+        condition: service_healthy
+
+  migrate:
+    environment:
+      MIGRATION_DB_HOST: haproxy
+    depends_on: !override
+      haproxy:
+        condition: service_healthy
+
+volumes:
+  etcddata:
+  patroni1data:
+  patroni2data:

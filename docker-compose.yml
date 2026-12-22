@@ -1,0 +1,306 @@
+name: hospital-queue
+
+x-hardened: &hardened
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  # --- Вхід: заміна самописного Broker ---------------------------------------
+  traefik:
+    # v3.6+ потрібен для Docker Engine 29+: старіші версії Traefik звертаються до Docker API v1.24, який той відхиляє.
+    image: traefik:v3.6
+    <<: *hardened
+    command:
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://dockerproxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --ping=true
+      # Таймаути: захист від повільних клієнтів (slowloris) і зависань апстріму; WebSocket не обмежується.
+      - --entrypoints.websecure.transport.respondingTimeouts.readTimeout=30s
+      - --entrypoints.websecure.transport.respondingTimeouts.idleTimeout=180s
+      - --serversTransport.forwardingTimeouts.dialTimeout=5s
+      - --serversTransport.forwardingTimeouts.responseHeaderTimeout=30s
+      - --accesslog=true
+      - --accesslog.format=json
+      - --accesslog.fields.headers.defaultmode=drop
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/traefik/dynamic:/etc/traefik/dynamic:ro
+      - ./infra/traefik/certs:/certs:ro
+    networks: [edge, socket]
+    depends_on: [dockerproxy]
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  # Traefik бачить лише read-only список контейнерів, а не повний docker.sock.
+  dockerproxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    <<: *hardened
+    environment:
+      CONTAINERS: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [socket]
+
+  # --- Застосунок: кілька реплік, без Synchronizer/Broker ----------------------
+  app:
+    build: ./app
+    <<: *hardened
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    mem_limit: 512m
+    pids_limit: 256
+    environment:
+      DB_HOST: pgbouncer
+      DB_USER: app
+      DB_NAME: ${POSTGRES_DB:?}
+      REDIS_HOST: redis
+      REDIS_USER: app
+      # TLS із перевіркою сертифіката до PgBouncer і Redis (внутрішній CA з secrets/tls_ca).
+      DB_SSL_CA: /run/secrets/tls_ca
+      REDIS_TLS_CA: /run/secrets/tls_ca
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ENABLE_DOCS: ${ENABLE_DOCS:-false}
+      MFA_REQUIRED_ROLES: ${MFA_REQUIRED_ROLES:-["admin","staff"]}
+      # Заголовки X-Forwarded-* приймаються лише від Traefik (підмережа мережі edge).
+      FORWARDED_ALLOW_IPS: 172.31.250.0/24
+    secrets: [jwt_secret, data_encryption_keys, db_password, redis_password, tls_ca]
+    deploy:
+      replicas: ${APP_REPLICAS:-2}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    networks: [edge, backend]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: hospital-queue_edge
+      traefik.http.services.app.loadbalancer.server.port: "8000"
+      traefik.http.services.app.loadbalancer.healthcheck.path: /healthz
+      traefik.http.services.app.loadbalancer.healthcheck.interval: 10s
+      # Заголовки безпеки та HSTS на рівні входу.
+      traefik.http.middlewares.sec.headers.stsSeconds: "31536000"
+      traefik.http.middlewares.sec.headers.stsIncludeSubdomains: "true"
+      traefik.http.middlewares.sec.headers.contentTypeNosniff: "true"
+      traefik.http.middlewares.sec.headers.frameDeny: "true"
+      traefik.http.middlewares.sec.headers.referrerPolicy: no-referrer
+      # Ліміт тіла запиту 1 МБ, повтор при мережевій помилці апстріму (безпечно завдяки Idempotency-Key),
+      # circuit breaker: тимчасово відсікає репліку, що масово повертає 5xx або недоступна.
+      traefik.http.middlewares.limit-body.buffering.maxRequestBodyBytes: "1048576"
+      traefik.http.middlewares.retry.retry.attempts: "2"
+      traefik.http.middlewares.retry.retry.initialInterval: 100ms
+      traefik.http.middlewares.breaker.circuitbreaker.expression: NetworkErrorRatio() > 0.30 || ResponseCodeRatio(500, 600, 0, 600) > 0.30
+      # WebSocket окремим маршрутом: без буферизації тіла, повторів і circuit breaker.
+      traefik.http.routers.app-ws.rule: PathPrefix(`/ws/`)
+      traefik.http.routers.app-ws.entrypoints: websecure
+      traefik.http.routers.app-ws.tls: "true"
+      traefik.http.routers.app-ws.middlewares: sec
+      traefik.http.routers.app-ws.service: app
+      traefik.http.routers.app-ws.priority: "20"
+      # /metrics і /readyz назовні не віддаються: Prometheus збирає метрики напряму з мережі backend.
+      traefik.http.routers.app.rule: PathPrefix(`/`) && !PathPrefix(`/metrics`) && !PathPrefix(`/readyz`)
+      traefik.http.routers.app.entrypoints: websecure
+      traefik.http.routers.app.tls: "true"
+      traefik.http.routers.app.middlewares: sec,limit-body,retry,breaker
+      traefik.http.routers.app.priority: "1"
+      # Ліміт запитів на вхід/реєстрацію/оновлення токена: 10/хв з однієї IP-адреси.
+      traefik.http.middlewares.login-limit.ratelimit.average: "10"
+      traefik.http.middlewares.login-limit.ratelimit.period: 1m
+      traefik.http.middlewares.login-limit.ratelimit.burst: "5"
+      traefik.http.routers.app-login.rule: Path(`/token`) || Path(`/token/refresh`) || Path(`/register`)
+      traefik.http.routers.app-login.entrypoints: websecure
+      traefik.http.routers.app-login.tls: "true"
+      traefik.http.routers.app-login.middlewares: login-limit,sec,limit-body
+      traefik.http.routers.app-login.service: app
+      traefik.http.routers.app-login.priority: "10"
+
+  migrate:
+    build: ./app
+    command: ["alembic", "upgrade", "head"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      MIGRATION_DB_USER: ${POSTGRES_USER:?}
+      MIGRATION_DB_NAME: ${POSTGRES_DB:?}
+      MIGRATION_DB_HOST: postgres
+      MIGRATION_DB_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+    restart: "no"
+
+  # --- Дані: заміна Main-DB (TCP-проксі) та Queue-DB (SQLite) -----------------
+  postgres:
+    image: postgres:16.6-alpine
+    <<: *hardened
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    entrypoint: ["sh", "/entrypoint-tls.sh"]
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - wal_level=replica
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/var/lib/postgresql/server.crt
+      - -c
+      - ssl_key_file=/var/lib/postgresql/server.key
+      # Архів WAL для відновлення на момент часу (PITR): scripts/backup-pitr.sh, scripts/restore-pitr.sh
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=test ! -f /wal_archive/%f && cp %p /wal_archive/%f
+    secrets: [postgres_password, db_password, replication_password, tls_server_crt, tls_server_key]
+    depends_on:
+      walfix:
+        condition: service_completed_successfully
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init.sh:/docker-entrypoint-initdb.d/10-roles.sh:ro
+      - ./infra/postgres/entrypoint-tls.sh:/entrypoint-tls.sh:ro
+      - wal_archive:/wal_archive
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Том архіву WAL створюється під root; розширюємо права власнику Postgres (uid 70 в alpine-образі).
+  walfix:
+    image: postgres:16.6-alpine
+    user: root
+    command: ["sh", "-c", "chown 70:70 /wal_archive && chmod 700 /wal_archive"]
+    volumes:
+      - wal_archive:/wal_archive
+    networks: [backend]
+    restart: "no"
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    <<: *hardened
+    volumes:
+      - ./infra/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    secrets:
+      - source: pgbouncer_userlist
+        target: /etc/pgbouncer/userlist.txt
+      - source: tls_server_key
+        target: /etc/pgbouncer/tls/server.key
+      - source: tls_server_crt
+        target: /etc/pgbouncer/tls/server.crt
+      - source: tls_ca
+        target: /etc/pgbouncer/tls/ca.crt
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+
+  redis:
+    image: redis:7.4-alpine
+    <<: *hardened
+    # noeviction: черги й токени не можуть бути мовчки витіснені при нестачі пам'яті.
+    # Користувач app: без небезпечних команд (FLUSHALL, CONFIG, KEYS, ...).
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --appendonly yes --maxmemory-policy noeviction
+        --port 0 --tls-port 6379 --tls-cert-file /run/secrets/tls_server_crt
+        --tls-key-file /run/secrets/tls_server_key --tls-ca-cert-file /run/secrets/tls_ca
+        --tls-auth-clients no --tls-replication yes
+        --requirepass "$$(cat /run/secrets/redis_admin_password)"
+        --user app on ">$$(cat /run/secrets/redis_password)" "~*" "&*" +@all -@dangerous -@admin
+    secrets: [redis_admin_password, redis_password, tls_server_crt, tls_server_key, tls_ca]
+    volumes:
+      - redisdata:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /run/secrets/tls_ca -a \"$$(cat /run/secrets/redis_admin_password)\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # --- Спостереження ----------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    <<: *hardened
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    networks: [backend]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    <<: *hardened
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    secrets: [grafana_password]
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [backend, edge]
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+  socket:
+    internal: true
+  backend:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.251.0/24
+
+secrets:
+  postgres_password: {file: ./secrets/postgres_password}
+  db_password: {file: ./secrets/db_password}
+  replication_password: {file: ./secrets/replication_password}
+  redis_admin_password: {file: ./secrets/redis_admin_password}
+  redis_password: {file: ./secrets/redis_password}
+  jwt_secret: {file: ./secrets/jwt_secret}
+  data_encryption_keys: {file: ./secrets/data_encryption_keys}
+  grafana_password: {file: ./secrets/grafana_password}
+  pgbouncer_userlist: {file: ./secrets/pgbouncer_userlist}
+  tls_ca: {file: ./secrets/tls_ca}
+  tls_server_crt: {file: ./secrets/tls_server_crt}
+  tls_server_key: {file: ./secrets/tls_server_key}
+
+volumes:
+  wal_archive:
+  pgdata:
+  redisdata:
+  promdata:
+  grafanadata:

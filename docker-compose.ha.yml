@@ -1,0 +1,89 @@
+# Високодоступний режим: docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d
+#   Redis: master + replica + 3 Sentinel (кворум 2), застосунок знаходить master через Sentinel.
+#   Postgres: streaming-репліка (hot standby) зі слотом реплікації; перемикання вручну: scripts/promote-replica.sh
+x-sentinel: &sentinel
+  image: redis:7.4-alpine
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  command: ["sh", "/sentinel.sh"]
+  volumes:
+    - ./infra/redis/sentinel.sh:/sentinel.sh:ro
+  secrets: [redis_admin_password, tls_server_crt, tls_server_key, tls_ca]
+  networks: [backend]
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  # Redis-вузли мають статичні IP: Sentinel стежить за адресами, а не за DNS-іменами
+  # (при зупинці контейнера ім'я перестає резолвитись і Sentinel зависає в режимі TILT).
+  redis:
+    networks:
+      backend:
+        ipv4_address: 172.31.251.10
+
+  app:
+    environment:
+      REDIS_SENTINELS: sentinel-1:26379,sentinel-2:26379,sentinel-3:26379
+      REDIS_MASTER_NAME: mymaster
+    depends_on:
+      sentinel-1:
+        condition: service_started
+
+  redis-replica:
+    image: redis:7.4-alpine
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --appendonly yes --maxmemory-policy noeviction
+        --port 0 --tls-port 6379 --tls-cert-file /run/secrets/tls_server_crt
+        --tls-key-file /run/secrets/tls_server_key --tls-ca-cert-file /run/secrets/tls_ca
+        --tls-auth-clients no --tls-replication yes
+        --replicaof 172.31.251.10 6379 --masterauth "$$(cat /run/secrets/redis_admin_password)"
+        --requirepass "$$(cat /run/secrets/redis_admin_password)"
+        --user app on ">$$(cat /run/secrets/redis_password)" "~*" "&*" +@all -@dangerous -@admin
+    secrets: [redis_admin_password, redis_password, tls_server_crt, tls_server_key, tls_ca]
+    volumes:
+      - redisreplicadata:/data
+    networks:
+      backend:
+        ipv4_address: 172.31.251.11
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  sentinel-1: *sentinel
+  sentinel-2: *sentinel
+  sentinel-3: *sentinel
+
+  postgres-replica:
+    image: postgres:16.6-alpine
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    user: root
+    command:
+      - sh
+      - -c
+      - >-
+        install -o postgres -g postgres -m 600 /run/secrets/tls_server_key /var/lib/postgresql/server.key;
+        install -o postgres -g postgres -m 644 /run/secrets/tls_server_crt /var/lib/postgresql/server.crt;
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+        mkdir -p "$$PGDATA" && chown postgres:postgres "$$PGDATA" && chmod 700 "$$PGDATA" &&
+        PGSSLMODE=verify-full PGSSLROOTCERT=/run/secrets/tls_ca PGPASSWORD="$$(cat /run/secrets/replication_password)"
+        su-exec postgres pg_basebackup -h postgres -U replicator -D "$$PGDATA" -R -S replica1 -C -X stream;
+        fi;
+        exec su-exec postgres postgres -c hot_standby=on -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key
+    secrets: [replication_password, tls_server_crt, tls_server_key, tls_ca]
+    volumes:
+      - pgreplicadata:/var/lib/postgresql/data
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  redisreplicadata:
+  pgreplicadata:

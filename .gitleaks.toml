@@ -1,0 +1,10 @@
+title = "hospital-queue gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Тестові фікстури (вигадані паролі та ключі ідемпотентності), не реальні секрети"
+paths = [
+  '''app/tests/.*''',
+]

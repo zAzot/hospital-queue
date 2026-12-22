@@ -1,0 +1,13 @@
+.env
+*.db
+*.log
+logs/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+secrets/
+infra/traefik/certs/
+backups/
+

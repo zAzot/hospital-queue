@@ -1,0 +1,8 @@
+tls:
+  certificates:
+    - certFile: /certs/dev.crt
+      keyFile: /certs/dev.key
+  options:
+    default:
+      minVersion: VersionTLS12
+      sniStrict: false

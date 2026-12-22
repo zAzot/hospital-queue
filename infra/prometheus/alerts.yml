@@ -1,0 +1,47 @@
+groups:
+  - name: hospital-queue
+    rules:
+      - alert: AppInstanceDown
+        expr: up{job="app"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Репліка застосунку {{ $labels.instance }} недоступна"
+
+      - alert: HighServerErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="app", status="5xx"}[5m]))
+            / clamp_min(sum(rate(http_requests_total{job="app"}[5m])), 1) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Понад 5% відповідей із помилкою 5xx протягом 5 хвилин"
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="app"}[5m]))) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 затримки відповіді понад 1 секунду"
+
+      - alert: ClientErrorSpike
+        expr: sum(rate(http_requests_total{job="app", status="4xx"}[5m])) > 5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Високий рівень 4xx (можливий підбір паролів або збій клієнта)"
+
+      - alert: QueueRedisMismatch
+        expr: max(queue_reconcile_mismatches) > 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "Redis і outbox розходяться: виконайте python -m hospital.cli reconcile --fix"
+
+      - alert: ReconcileNotRunning
+        expr: sum(increase(queue_reconcile_runs_total[30m])) == 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Планова звірка черг не виконується понад 30 хвилин"
