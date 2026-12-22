@@ -56,9 +56,63 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
 
+  k8s-validate:
+    # Статична перевірка маніфестів: збірка Kustomize + схеми Kubernetes (kubeconform).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          sudo mv kubeconform /usr/local/bin/
+      - name: Render and validate
+        run: |
+          kubectl kustomize k8s/overlays/kind > rendered.yaml
+          kubeconform -strict -summary -ignore-missing-schemas rendered.yaml
+
+  k8s-e2e:
+    # Повне розгортання в kind і наскрізний смоук-тест через ingress.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: hospital-queue
+          config: k8s/kind-cluster.yaml
+          node_image: kindest/node:v1.34.0
+          wait: 120s
+      - name: Build and load image
+        run: |
+          docker build -t hospital-queue-app:local app
+          kind load docker-image hospital-queue-app:local --name hospital-queue
+      - name: Install ingress-nginx
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.15.1/deploy/static/provider/kind/deploy.yaml
+          kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+      - name: Create secrets and deploy
+        run: |
+          pip install cryptography
+          python k8s/create_secrets.py
+          kubectl apply -k k8s/overlays/kind
+          kubectl -n hospital-queue wait --for=condition=complete job/migrate --timeout=240s
+          kubectl -n hospital-queue rollout status deployment/app --timeout=240s
+      - name: Smoke test through ingress
+        run: |
+          echo "127.0.0.1 hospital.localtest.me" | sudo tee -a /etc/hosts
+          kubectl -n hospital-queue exec deploy/app -c app -- env ADMIN_PASSWORD=Orbit-Plum-Tractor-731 \
+            python -m hospital.cli create-admin --username root --email root@example.com
+          pip install httpx pyotp websockets
+          SMOKE_BASE_URL=http://hospital.localtest.me:8080 python scripts/smoke_test.py
+      - name: Dump cluster state on failure
+        if: failure()
+        run: |
+          kubectl -n hospital-queue get pods,job,events -o wide || true
+          kubectl -n hospital-queue logs -l app.kubernetes.io/name=app --all-containers --tail=80 || true
+
   publish:
     # Публікація образу в GHCR лише з main і лише після успішних перевірок.
-    needs: [test, secrets-scan, image]
+    needs: [test, secrets-scan, image, k8s-validate, k8s-e2e]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

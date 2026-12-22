@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hospital-queue
+  labels:
+    # Pod Security Standards: restricted (не root, drop ALL, seccomp RuntimeDefault, без privilege escalation).
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

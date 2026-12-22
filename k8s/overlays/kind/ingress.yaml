@@ -1,0 +1,42 @@
+# Ingress для локального kind (ingress-nginx). Заміна Traefik із Compose-стеку.
+# /metrics і /readyz назовні не віддаються (regex із негативним lookahead), як у docker-compose.yml.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app
+  annotations:
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "180"   # WebSocket
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "180"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: hospital.localtest.me
+      http:
+        paths:
+          - path: /(?!metrics|readyz).*
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: app
+                port: {number: 8000}
+---
+# Ліміт запитів на вхід/реєстрацію/оновлення токена: 10 на хвилину з однієї IP (як login-limit у Traefik).
+# Окремий Ingress, бо анотації limit-* діють на весь Ingress.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-login
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rpm: "10"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1"
+    nginx.ingress.kubernetes.io/proxy-body-size: 1m
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: hospital.localtest.me
+      http:
+        paths:
+          - {path: /token, pathType: Prefix, backend: {service: {name: app, port: {number: 8000}}}}
+          - {path: /register, pathType: Exact, backend: {service: {name: app, port: {number: 8000}}}}

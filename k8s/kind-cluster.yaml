@@ -1,0 +1,15 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: hospital-queue
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      # Хост 8080/8443 -> ingress-nginx у кластері (80/443 на Windows часто зайняті).
+      - {containerPort: 80, hostPort: 8080, protocol: TCP}
+      - {containerPort: 443, hostPort: 8443, protocol: TCP}

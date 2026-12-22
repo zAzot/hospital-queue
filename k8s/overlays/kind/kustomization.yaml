@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: hospital-queue
+
+resources:
+  - ../../base
+  - ingress.yaml
+
+# Локально зібраний образ, завантажений у kind (kind load docker-image).
+images:
+  - name: ghcr.io/zazot/hospital-queue-app
+    newName: hospital-queue-app
+    newTag: local

@@ -5,10 +5,14 @@
 
 Запити до /token розтягуються в часі, щоб не впиратися в ліміт входу Traefik (10/хв).
 """
-import asyncio, json, ssl, time, httpx, pyotp, websockets
+import asyncio, json, os, ssl, sys, time, httpx, pyotp, websockets
 
-PW = "Orbit-Plum-Tractor-731"
-B = "https://localhost"
+# Параметри середовища: Compose (за замовчуванням) або Kubernetes, напр.
+#   SMOKE_BASE_URL=http://hospital.localtest.me:8080 python scripts/smoke_test.py
+PW = os.environ.get("ADMIN_PASSWORD", "Orbit-Plum-Tractor-731")
+B = os.environ.get("SMOKE_BASE_URL", "https://localhost").rstrip("/")
+TLS = B.startswith("https://")
+WS_BASE = ("wss://" if TLS else "ws://") + B.split("://", 1)[1]
 fails = 0
 
 
@@ -38,12 +42,15 @@ async def throttle(request):
 
 async def main():
     async with httpx.AsyncClient(base_url=B, verify=False, timeout=30, follow_redirects=False, event_hooks={"request": [throttle]}) as c:
-        r = await httpx.AsyncClient(timeout=10).get("http://localhost/healthz")
-        check("HTTP redirects to HTTPS", r.status_code in (301, 302, 307, 308) and r.headers["location"].startswith("https://"), r.status_code)
         r = await c.get("/healthz")
-        check("healthz over TLS", r.status_code == 200)
-        check("HSTS header from Traefik", "max-age=31536000" in r.headers.get("strict-transport-security", ""), r.headers)
-        check("nosniff header", r.headers.get("x-content-type-options") == "nosniff")
+        check("healthz", r.status_code == 200)
+        if TLS:  # заголовки та редирект забезпечує Traefik (Compose); у kind-оверлеї ingress працює по HTTP
+            r2 = await httpx.AsyncClient(timeout=10).get("http://localhost/healthz")
+            check("HTTP redirects to HTTPS", r2.status_code in (301, 302, 307, 308) and r2.headers["location"].startswith("https://"), r2.status_code)
+            check("HSTS header from Traefik", "max-age=31536000" in r.headers.get("strict-transport-security", ""), r.headers)
+            check("nosniff header", r.headers.get("x-content-type-options") == "nosniff")
+        else:
+            print("SKIP HTTPS redirect / HSTS / nosniff (HTTP-режим)")
         check("/docs disabled", (await c.get("/docs")).status_code == 404)
         check("/metrics hidden", (await c.get("/metrics")).status_code == 404)
         check("/admin/register gone", (await c.post("/admin/register", data={})).status_code in (404, 405))
@@ -93,7 +100,7 @@ async def main():
         events = []
 
         async def ws_listen(token, ready):
-            async with websockets.connect(f"wss://localhost/ws/queue/{h}/{d}", ssl=ctx) as ws:
+            async with websockets.connect(f"{WS_BASE}/ws/queue/{h}/{d}", ssl=ctx if TLS else None) as ws:
                 await ws.send(json.dumps({"token": token}))
                 events.append(json.loads(await ws.recv()))
                 ready.set()
@@ -104,7 +111,7 @@ async def main():
         task = asyncio.create_task(ws_listen(doc_tok, ready))
         await asyncio.wait_for(ready.wait(), 10)
         try:
-            async with websockets.connect(f"wss://localhost/ws/queue/{h}/{d}", ssl=ctx) as bad:
+            async with websockets.connect(f"{WS_BASE}/ws/queue/{h}/{d}", ssl=ctx if TLS else None) as bad:
                 await bad.send(json.dumps({"token": "garbage"}))
                 await asyncio.wait_for(bad.recv(), 5)
             check("ws rejects bad token", False)
@@ -129,5 +136,7 @@ async def main():
         check("lockout/rate limit engaged (429 appears)", 429 in codes, codes)
         check("locked even with right password", (await c.post("/token", data={"username": "pat", "password": PW})).status_code == 429)
     print("FAILED:", fails)
+    return fails
 
-asyncio.run(main())
+
+sys.exit(1 if asyncio.run(main()) else 0)
