@@ -9,7 +9,7 @@ __pycache__/
 .ruff_cache/
 secrets/
 infra/traefik/certs/
-backups/
+/backups/
 
 
 # Terraform
