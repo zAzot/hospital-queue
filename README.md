@@ -1,5 +1,7 @@
 # Hospital queue (Project 528 v2)
 
+[![ci](https://github.com/zAzot/hospital-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/zAzot/hospital-queue/actions/workflows/ci.yml)
+
 API черг до лікарів на готових компонентах замість самописної інфраструктури, з посиленою безпекою,
 резервуванням даних і спільним шаром коду.
 
