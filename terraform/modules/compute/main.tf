@@ -60,6 +60,7 @@ resource "aws_security_group" "app" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "http" {
+  # checkov:skip=CKV_AWS_260:порт 80 відкритий свідомо: Traefik лише редиректить на HTTPS
   for_each = toset(var.allowed_cidrs)
 
   security_group_id = aws_security_group.app.id

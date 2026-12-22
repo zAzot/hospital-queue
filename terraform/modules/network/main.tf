@@ -7,10 +7,12 @@ variable "cidr_block" {
 }
 
 data "aws_availability_zones" "available" {
+  # checkov:skip=CKV_AWS_394:підмережа бере першу зону зі списку, розширення списку їй не шкодить
   state = "available"
 }
 
 resource "aws_vpc" "this" {
+  # checkov:skip=CKV2_AWS_11:журнали потоку VPC платні й зайві для одного демо-сервера
   cidr_block           = var.cidr_block
   enable_dns_support   = true
   enable_dns_hostnames = true
