@@ -1,0 +1,34 @@
+#!/bin/bash
+# Початкове налаштування сервера: Docker, Compose, клонування репозиторію, запуск стеку.
+# Журнал: /var/log/hospital-bootstrap.log
+set -euo pipefail
+exec > >(tee /var/log/hospital-bootstrap.log) 2>&1
+
+dnf install -y docker git python3-pip cronie
+systemctl enable --now docker crond
+
+# Плагін Compose з релізу GitHub із перевіркою контрольної суми.
+plugin_dir=/usr/local/lib/docker/cli-plugins
+mkdir -p "$plugin_dir"
+base="https://github.com/docker/compose/releases/download/${compose_version}"
+curl -fsSL -o "$plugin_dir/docker-compose" "$base/docker-compose-linux-x86_64"
+expected=$(curl -fsSL "$base/docker-compose-linux-x86_64.sha256" | awk '{print $1}')
+echo "$expected  $plugin_dir/docker-compose" | sha256sum -c -
+chmod +x "$plugin_dir/docker-compose"
+
+git clone --depth 1 --branch "${repo_ref}" "${repo_url}" /opt/hospital-queue
+cd /opt/hospital-queue
+
+# Секрети й сертифікати генеруються на самому сервері та не залишають його.
+pip3 install cryptography
+python3 scripts/init_secrets.py
+python3 scripts/gen_dev_cert.py
+
+docker compose up -d --build
+
+# Щоденний зашифрований бекап Postgres у S3. Парольну фразу secrets/backup_passphrase
+# зберігайте окремо: без неї дамп не відновити.
+cat > /etc/cron.d/hospital-backup <<'CRON'
+17 3 * * * root cd /opt/hospital-queue && ./scripts/backup.sh && aws s3 sync backups/ s3://${backup_bucket}/postgres/ --only-show-errors
+CRON
+chmod 644 /etc/cron.d/hospital-backup

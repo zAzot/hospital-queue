@@ -11,3 +11,12 @@ secrets/
 infra/traefik/certs/
 backups/
 
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+backend.hcl
+crash.log

@@ -1,0 +1,7 @@
+# Скопіюйте в backend.hcl (файл у .gitignore) і підставте бакет, який створив bootstrap/:
+#   terraform init -backend-config=backend.hcl
+bucket       = "hospital-queue-tfstate-<ACCOUNT_ID>"
+key          = "hospital-queue/terraform.tfstate"
+region       = "eu-central-1"
+encrypt      = true
+use_lockfile = true # нативне блокування в S3 (Terraform >= 1.10), DynamoDB не потрібна

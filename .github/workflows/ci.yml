@@ -110,9 +110,45 @@ jobs:
           kubectl -n hospital-queue get pods,job,events -o wide || true
           kubectl -n hospital-queue logs -l app.kubernetes.io/name=app --all-containers --tail=80 || true
 
+  terraform:
+    # Статичні перевірки інфраструктури як коду. Без облікових даних AWS: plan і apply тут не виконуються.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+      - name: fmt
+        run: terraform fmt -check -recursive
+      - name: validate (root)
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: validate (bootstrap)
+        working-directory: terraform/bootstrap
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init
+          tflint --recursive
+      - name: checkov
+        run: |
+          pip install checkov==3.4.15
+          checkov -d . --framework terraform --quiet --compact
+
   publish:
     # Публікація образу в GHCR лише з main і лише після успішних перевірок.
-    needs: [test, secrets-scan, image, k8s-validate, k8s-e2e]
+    needs: [test, secrets-scan, image, k8s-validate, k8s-e2e, terraform]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
